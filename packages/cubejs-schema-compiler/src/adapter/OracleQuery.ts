@@ -113,9 +113,19 @@ export class OracleQuery extends BaseQuery {
     return `CAST(TO_TIMESTAMP_TZ(:"${value}", 'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"') AS DATE)`;
   }
 
+  // A DATE parameter leaves a DATE column as it is, so its index applies; against TIMESTAMP WITH TIME ZONE
+  // Oracle converts the column instead. The exclusive upper bound of the ranges keeps the fraction of a
+  // TIMESTAMP column's last second that the DATE drops.
   public timeStampCast(value: string) {
-    // Return timezone-aware timestamp for TIMESTAMP comparisons
-    return `TO_TIMESTAMP_TZ(:"${value}", 'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"')`;
+    return this.dateTimeCast(value);
+  }
+
+  public timeRangeFilter(dimensionSql: string, fromTimeStampParam: string, toTimeStampParam: string) {
+    return `${dimensionSql} >= ${fromTimeStampParam} AND ${dimensionSql} < ${toTimeStampParam} + INTERVAL '1' SECOND`;
+  }
+
+  public timeNotInRangeFilter(dimensionSql: string, fromTimeStampParam: string, toTimeStampParam: string) {
+    return `${dimensionSql} < ${fromTimeStampParam} OR ${dimensionSql} >= ${toTimeStampParam} + INTERVAL '1' SECOND`;
   }
 
   public timeStampParam(timeDimension: BaseTimeDimension) {
@@ -314,7 +324,11 @@ export class OracleQuery extends BaseQuery {
     // Oracle - which has no default LIKE escape character - applying the
     // planner's escaping with nothing to interpret it.
     templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %}LIKE LOWER({{ pattern }}) ESCAPE \'\\\'';
-    templates.tesseract.time_param_cast = 'TO_TIMESTAMP_TZ({{ expr }}, \'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"\')';
+    // Same as timeStampCast and the range filters above, for the native planner; `lte`/`gt` stay as they are
+    // because number filters share them.
+    templates.tesseract.time_param_cast = 'CAST(TO_TIMESTAMP_TZ({{ expr }}, \'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"\') AS DATE)';
+    templates.filters.time_range_filter = '{{ column }} >= {{ from_timestamp }} AND {{ column }} < {{ to_timestamp }} + INTERVAL \'1\' SECOND';
+    templates.filters.time_not_in_range_filter = '{{ column }} < {{ from_timestamp }} OR {{ column }} >= {{ to_timestamp }} + INTERVAL \'1\' SECOND';
 
     // Oracle has no `STRING` type (used by the default in CAST(... AS STRING),
     // e.g. the multi-column count() concatenation). CAST to VARCHAR2 requires a

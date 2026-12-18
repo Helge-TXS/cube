@@ -4,6 +4,8 @@ import { OracleQuery } from '../../src/adapter/OracleQuery';
 import { prepareJsCompiler } from './PrepareCompiler';
 
 describe('OracleQuery', () => {
+  const DATE_PARAM = 'CAST(TO_TIMESTAMP_TZ(:"?", \'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"\') AS DATE)';
+
   const compilers = prepareJsCompiler(`
     cube(\`visitors\`, {
       sql: \`
@@ -888,7 +890,7 @@ describe('OracleQuery', () => {
     });
   });
 
-  it('generates TO_TIMESTAMP_TZ with millisecond precision for date range filters', async () => {
+  it('compares date range filters as DATE with an exclusive upper bound', async () => {
     await compilers.compile();
 
     const query = compilers.createQuery(OracleQuery, {
@@ -905,13 +907,60 @@ describe('OracleQuery', () => {
 
     const [sql, params] = query.buildSqlAndParams();
 
-    // Verify TO_TIMESTAMP_TZ is used with proper ISO 8601 format including milliseconds
-    expect(sql).toContain('TO_TIMESTAMP_TZ(:"?", \'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"\')');
-    expect(sql).toMatch(/created_at\s+>=\s+TO_TIMESTAMP_TZ/);
-    expect(sql).toMatch(/created_at\s+<=\s+TO_TIMESTAMP_TZ/);
-    
-    // Verify parameters include millisecond precision
+    expect(sql).toContain(`created_at >= ${DATE_PARAM}`);
+    expect(sql).toContain(`created_at < ${DATE_PARAM} + INTERVAL '1' SECOND`);
     expect(params).toEqual(['2024-02-01T00:00:00.000Z', '2024-02-02T23:59:59.999Z']);
+  });
+
+  describe.each([
+    ['legacy planner', false],
+    ['native planner', true],
+  ])('date filters on a time dimension (%s)', (_name, useNativeSqlPlanner) => {
+    const whereOf = async (filters: any[]) => {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
+        measures: ['visitors.count'],
+        filters,
+        timezone: 'UTC',
+        useNativeSqlPlanner,
+      });
+      const [sql] = query.buildSqlAndParams();
+      return sql.replace(/\s+/g, ' ');
+    };
+
+    it('reads the value of equals as DATE, so an index on a DATE column applies', async () => {
+      const sql = await whereOf([{ member: 'visitors.createdAt', operator: 'equals', values: ['2024-02-01'] }]);
+
+      expect(sql).toMatch(/created_at = CAST\(TO_TIMESTAMP_TZ\((?::"\?"|\?), 'YYYY-MM-DD"T"HH24:MI:SS\.FF"Z"'\) AS DATE\)/);
+      expect(sql).not.toMatch(/[^(]TO_TIMESTAMP_TZ\(/);
+    });
+
+    it('ends inDateRange before the second after its upper bound', async () => {
+      const sql = await whereOf([{ member: 'visitors.createdAt', operator: 'inDateRange', values: ['2024-02-01', '2024-02-02'] }]);
+
+      expect(sql).toContain(`created_at >= ${DATE_PARAM} AND "visitors".created_at < ${DATE_PARAM} + INTERVAL '1' SECOND`);
+    });
+
+    it('starts notInDateRange again at the second after its upper bound', async () => {
+      const sql = await whereOf([{ member: 'visitors.createdAt', operator: 'notInDateRange', values: ['2024-02-01', '2024-02-02'] }]);
+
+      expect(sql).toContain(`created_at < ${DATE_PARAM} OR "visitors".created_at >= ${DATE_PARAM} + INTERVAL '1' SECOND`);
+    });
+
+    it('reads the value of beforeOrOnDate as DATE without moving its bound', async () => {
+      const sql = await whereOf([{ member: 'visitors.createdAt', operator: 'beforeOrOnDate', values: ['2024-02-01T23:59:59'] }]);
+
+      expect(sql).toContain(`created_at <= ${DATE_PARAM}`);
+      expect(sql).not.toContain('INTERVAL \'1\' SECOND');
+    });
+
+    it('leaves a comparison on a number dimension as it is', async () => {
+      const sql = await whereOf([{ member: 'visitors.id', operator: 'lte', values: ['5'] }]);
+
+      expect(sql).toMatch(/visitors"\.id <= :?"?\?"?/);
+      expect(sql).not.toContain('INTERVAL');
+      expect(sql).not.toContain('TO_TIMESTAMP_TZ');
+    });
   });
 
   it('generates TRUNC function for day granularity grouping', async () => {
